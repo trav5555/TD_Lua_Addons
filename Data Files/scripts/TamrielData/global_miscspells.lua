@@ -206,6 +206,154 @@ local function canBeCorrupted(target)
     return true
 end
 
+local function isInterventionCell(cell, regions)
+	for _,v in pairs(regions) do
+		local regionID, xLeft, xRight, yBottom, yTop = unpack(v, 1, 5)
+			if (regionID == nil) or (cell.region and cell.region == string.lower(regionID)) then
+				if not xLeft then -- Checks whether cell boundaries are being used; if xLeft is nil, then all of the others should be too
+					return true
+				else
+					if (cell.gridX >= xLeft) and (cell.gridX <= xRight) and (cell.gridY >= yBottom) and (cell.gridY <= yTop) then
+						return true
+					else
+						return false
+					end
+				end
+			end
+	end
+
+	return false
+end
+
+local function applyIntervention(player, markerId, coveredRegions)
+    if not types.Player.isTeleportingEnabled(player) then
+        player:sendEvent('ShowMessage', { message = core.getGMST("sTeleportDisabled") })
+        return
+    end
+
+    local visitedCells = {}
+    local function getExteriorCellFrom(cell)
+        if not cell or visitedCells[cell.id] then return nil end
+        visitedCells[cell.id] = true
+        if cell.isExterior or cell:hasTag("QuasiExterior") then
+            return cell
+        end
+
+        for _, door in ipairs(cell:getAll(types.Door)) do
+            if types.Door.isTeleport(door) then
+                local tgtCell = getExteriorCellFrom(types.Door.destCell(door))
+                if tgtCell ~= nil then
+                    return tgtCell
+                end
+            end
+        end
+        return nil
+    end
+    visitedCells = {}
+    local startCell = getExteriorCellFrom(player.cell)
+    if startCell == nil then
+        return
+    end
+
+    if not isInterventionCell(startCell, coveredRegions) then
+        player:sendEvent('ShowMessage', { message = l10n("Magic_rangeKyne") })
+        return
+    end
+
+    local function gatherInterventionMarkerClosestTo(startCell)
+        local function findInterventionMarkerInCell(cell)
+            local statics = cell:getAll(types.Static)
+            if statics then
+                for _, obj in ipairs(statics) do
+                    if obj.recordId == markerId then
+                        return obj
+                    end
+                end
+            end
+            return nil
+        end
+
+        local markers = {}
+        local minGridSize = math.huge
+        for _, cell in ipairs(world.cells) do
+            if isInterventionCell(cell, coveredRegions) then
+                local possibleMarker = findInterventionMarkerInCell(cell)
+                if possibleMarker ~= nil then
+
+                    local deltaX = cell.gridX - startCell.gridX
+                    local deltaY = cell.gridY - startCell.gridY
+                    local gridSize = math.max(math.abs(deltaX), math.abs(deltaY)) * 2
+
+                    if gridSize == 0 then
+                        return {
+                            cell = cell,
+                            position = possibleMarker.position,
+                            rotation = possibleMarker.rotation
+                        }
+                    end
+
+                    if gridSize <= minGridSize then
+                        if gridSize < minGridSize then
+                            markers = {}
+                            minGridSize = gridSize
+                        end
+                        table.insert(markers, {
+                            cell = cell,
+                            markerObject = possibleMarker,
+                            gridCol = gridSize / 2 + deltaX,
+                            gridRow = gridSize / 2 + deltaY
+                        })
+                    end
+                end
+            end
+        end
+
+        if #markers == 0 then
+            return nil
+        elseif #markers == 1 then
+            return {
+                cell = markers[1].cell,
+                position = markers[1].markerObject.position,
+                rotation = markers[1].markerObject.rotation
+            }
+        end
+        -- All markers on the same ring, resolve by spiral
+        local closestMarker = nil
+        local earliestDistance = math.huge
+        for _, markerInfo in ipairs(markers) do
+            local distance = 0
+            if markerInfo.gridRow == 0 then
+                distance = markerInfo.gridCol
+            elseif markerInfo.gridCol == minGridSize then
+                distance = minGridSize + markerInfo.gridRow
+            elseif markerInfo.gridRow == minGridSize then
+                distance = minGridSize*3 - markerInfo.gridCol
+            else
+                distance = minGridSize*4 - markerInfo.gridRow
+            end
+            if distance < earliestDistance then
+                closestMarker = markerInfo
+                earliestDistance = distance
+            end
+        end
+        if closestMarker == nil then return closestMarker end
+        return {
+            cell = closestMarker.cell,
+            position = closestMarker.markerObject.position,
+            rotation = closestMarker.markerObject.rotation
+        }
+    end
+
+    local foundMarker = gatherInterventionMarkerClosestTo(startCell)
+    if foundMarker ~= nil then
+        player:teleport(
+            foundMarker.cell,
+            foundMarker.position,
+            { onGround = true, rotation = foundMarker.rotation }
+        )
+    end
+end
+
 local function restoreCharge(item, caster)
     if not item then
         return
@@ -379,6 +527,12 @@ local onStart = {
         state.timeScale = scale
         store(target, spell, effect)
         track.ignore = false
+    end,
+    t_intervention_kyne = function(target, spell, effect, track)
+        if types.Player.objectIsInstance(target) then
+            applyIntervention(target, "t_aid_kyneinterventionmarker", magicData.kyne_intervention_regions)
+            track.ignore = false
+        end
     end,
 }
 
